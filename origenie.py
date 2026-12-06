@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
+
 import argparse
 import base64
 import concurrent.futures as Futures
 import hashlib
+import importlib
 import ipaddress
 import json
 import os
+import platform
 import random
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -318,7 +322,7 @@ def FaviconHash(Raw):
     return Murmur3(base64.encodebytes(Raw))
 
 
-# CDN ranges
+# CDN Ranges
 CdnRanges = {
     "Cloudflare": [],
     "Akamai": ["23.32.0.0/11", "23.192.0.0/11", "104.64.0.0/10", "184.24.0.0/13", "2.16.0.0/13"],
@@ -389,7 +393,7 @@ def HttpSimple(Url, Timeout=None, HostHeader=None):
         return Resp.read()
 
 
-# DNS backend
+# DNS Backend
 HaveDns = False
 try:
     import dns.resolver
@@ -399,12 +403,8 @@ try:
 except Exception:
     HaveDns = False
 
-HaveDig = False
-try:
-    subprocess.run(["dig", "-v"], capture_output=True, timeout=4)
-    HaveDig = True
-except Exception:
-    HaveDig = False
+HaveDig = shutil.which("dig") is not None
+HaveSsl = shutil.which("openssl") is not None
 
 
 def DigQuery(Name, RType):
@@ -489,6 +489,194 @@ def AsnLookup(Ip):
         if NParts:
             Name = NParts[-1].strip()
     return {"Asn": Asn, "Prefix": Parts[1], "Cc": Parts[2], "Org": Name}
+
+
+# Optional deps bootstrap
+def IsTermux():
+    return bool(os.environ.get("TERMUX_VERSION")) or "com.termux" in os.environ.get("PREFIX", "")
+
+
+def LinuxDistro():
+    Id, Like = "", ""
+    try:
+        with open("/etc/os-release") as F:
+            for Ln in F:
+                if Ln.startswith("ID="):
+                    Id = Ln.split("=", 1)[1].strip().strip('"').lower()
+                elif Ln.startswith("ID_LIKE="):
+                    Like = Ln.split("=", 1)[1].strip().strip('"').lower()
+    except Exception:
+        pass
+    return Id, Like
+
+
+def PrivPrefix():
+    if os.name == "nt" or platform.system() == "Darwin" or IsTermux():
+        return []
+    try:
+        if os.geteuid() == 0:
+            return []
+    except AttributeError:
+        pass
+    if shutil.which("sudo"):
+        return ["sudo"]
+    if shutil.which("doas"):
+        return ["doas"]
+    return None
+
+
+def SystemPkgSpec():
+    if IsTermux():
+        return (["pkg", "install", "-y"], "dnsutils", "openssl")
+    Sys = platform.system()
+    if Sys == "Darwin":
+        return (["brew", "install"], "bind", "openssl") if shutil.which("brew") else None
+    if Sys == "FreeBSD":
+        return (["pkg", "install", "-y"], "bind-tools", "openssl")
+    if Sys == "Windows":
+        if shutil.which("choco"):
+            return (["choco", "install", "-y"], None, "openssl")
+        if shutil.which("scoop"):
+            return (["scoop", "install"], None, "openssl")
+        return None
+    if Sys != "Linux":
+        return None
+    Id, Like = LinuxDistro()
+    Both = Id + " " + Like
+    if any(W in Both for W in ("debian", "ubuntu", "kali", "mint", "pop", "raspbian", "zorin", "elementary")):
+        return (["apt-get", "install", "-y"], "dnsutils", "openssl")
+    if any(W in Both for W in ("fedora", "rhel", "centos", "rocky", "almalinux", "ol", "amzn")):
+        Mgr = "dnf" if shutil.which("dnf") else "yum"
+        return ([Mgr, "install", "-y"], "bind-utils", "openssl")
+    if any(W in Both for W in ("arch", "manjaro", "endeavouros", "garuda", "artix")):
+        return (["pacman", "-S", "--noconfirm"], "bind", "openssl")
+    if "suse" in Both:
+        return (["zypper", "--non-interactive", "install"], "bind-utils", "openssl")
+    if "alpine" in Both:
+        return (["apk", "add"], "bind-tools", "openssl")
+    if "void" in Both:
+        return (["xbps-install", "-y"], "bind-utils", "openssl")
+    if "gentoo" in Both:
+        return (["emerge", "--noreplace"], "net-dns/bind-tools", "dev-libs/openssl")
+    for Mgr in ("apt-get", "dnf", "yum", "pacman", "apk", "zypper", "xbps-install"):
+        if shutil.which(Mgr):
+            if Mgr == "pacman":
+                return (["pacman", "-S", "--noconfirm"], "bind", "openssl")
+            if Mgr == "apk":
+                return (["apk", "add"], "bind-tools", "openssl")
+            if Mgr == "zypper":
+                return (["zypper", "--non-interactive", "install"], "bind-utils", "openssl")
+            if Mgr == "xbps-install":
+                return (["xbps-install", "-y"], "bind-utils", "openssl")
+            return ([Mgr, "install", "-y"], "dnsutils" if Mgr == "apt-get" else "bind-utils", "openssl")
+    return None
+
+
+def RefreshBackends():
+    global HaveDns, HaveDig, HaveSsl, dns
+    try:
+        dns = importlib.import_module("dns")
+        importlib.import_module("dns.resolver")
+        importlib.import_module("dns.zone")
+        importlib.import_module("dns.query")
+        HaveDns = True
+    except Exception:
+        HaveDns = False
+    HaveDig = shutil.which("dig") is not None
+    HaveSsl = shutil.which("openssl") is not None
+
+
+def DepsMissing():
+    Miss = []
+    if not HaveDns and not HaveDig:
+        Miss.append("dns")
+    if not HaveSsl:
+        Miss.append("openssl")
+    return Miss
+
+
+def PipInstallDnspython():
+    try:
+        R = subprocess.run([sys.executable, "-m", "pip", "--version"], capture_output=True, timeout=20)
+        if R.returncode != 0:
+            raise Exception("no pip")
+    except Exception:
+        try:
+            subprocess.run([sys.executable, "-m", "ensurepip", "--upgrade"], capture_output=True, timeout=90)
+        except Exception:
+            return False
+    Cmd = [sys.executable, "-m", "pip", "install", "--user", "dnspython"]
+    try:
+        R = subprocess.run(Cmd, capture_output=True, text=True, timeout=240)
+        if R.returncode != 0 and "externally-managed" in (R.stdout + R.stderr).lower():
+            R = subprocess.run(Cmd + ["--break-system-packages"], capture_output=True, text=True, timeout=240)
+        return R.returncode == 0
+    except Exception:
+        return False
+
+
+def RunSysInstall(Pkgs):
+    Spec = SystemPkgSpec()
+    if not Spec:
+        Warn("no supported package manager found - install dig/openssl manually for your OS")
+        return False
+    Argv, DigPkg, SslPkg = Spec
+    Want = []
+    if "dns" in Pkgs and DigPkg:
+        Want.append(DigPkg)
+    if "openssl" in Pkgs and SslPkg:
+        Want.append(SslPkg)
+    if not Want:
+        return True
+    Priv = PrivPrefix()
+    if Priv is None:
+        Warn(f"system install needs root - run manually: {' '.join(Argv + Want)}")
+        return False
+    Cmd = Priv + Argv + Want
+    Info(f"running: {Paint(' '.join(Cmd), Pal.Grey)}")
+    try:
+        R = subprocess.run(Cmd, timeout=900)
+        return R.returncode == 0
+    except Exception as E:
+        Fail(f"system install failed: {E}")
+        return False
+
+
+def OfferDeps(Auto=False):
+    Miss = DepsMissing()
+    if not Miss:
+        return
+    Names = {"dns": "dnspython / dig (full DNS + AXFR)", "openssl": "openssl (certificate parsing)"}
+    print()
+    Warn("optional dependencies missing: " + ", ".join(Names[M] for M in Miss))
+    print(Paint("    Origenie runs without them; installing unlocks faster DNS, zone transfers and cert parsing.", Pal.Grey))
+    if not Auto:
+        if not sys.stdin.isatty():
+            return
+        try:
+            Want = Prompt("install the missing optional deps now? (auto-detects your OS)", Default="y", Choices=["y", "n"])
+        except KeyboardInterrupt:
+            return
+        if Want != "y":
+            Info("skipping install - continuing with stdlib fallbacks")
+            return
+    if "dns" in Miss:
+        with Spin("installing dnspython via pip (--user, no root)"):
+            Ok = PipInstallDnspython()
+        RefreshBackends()
+        if Ok and HaveDns:
+            Good("dnspython installed - full DNS backend active")
+        else:
+            Warn("pip route unavailable - falling back to system package manager")
+    Still = DepsMissing()
+    if Still:
+        with Spin("installing system packages (may prompt for sudo)"):
+            RunSysInstall(Still)
+        RefreshBackends()
+    if not DepsMissing():
+        Good("all optional dependencies satisfied")
+    else:
+        Warn("still missing: " + ", ".join(DepsMissing()) + " - continuing with fallbacks")
 
 
 # Scope guard
@@ -888,6 +1076,8 @@ def RawFetch(Ip, HostHeader, UseTls, Path="/", Port=None, Timeout=None, Method="
 def ParseCert(Der):
     Info = {"Sans": [], "Cn": "", "Issuer": "", "NotAfter": "",
             "Sha256": hashlib.sha256(Der).hexdigest()}
+    if not HaveSsl:
+        return Info
     try:
         Out = subprocess.run(["openssl", "x509", "-inform", "DER", "-noout",
                               "-subject", "-issuer", "-enddate", "-ext", "subjectAltName"],
@@ -1652,7 +1842,7 @@ def CollectPassive(Root):
     with Spin("querying CT logs"):
         Crt = GetCrtSh(Root) | GetCertSpotter(Root)
     Info(f"certificate transparency returned {Paint(str(len(Crt)), Pal.Cyan)} names")
-    with Spin("pulling passive DNS (wayback/otx/hackertarget/rapiddns)"):
+    with Spin("pulling passive DNS (WB/OTX/HT/Rapiddns)"):
         Passive = GetWayback(Root) | GetOtx(Root) | GetHackerTarget(Root) | GetRapidDns(Root)
     Info(f"passive DNS returned {Paint(str(len(Passive)), Pal.Cyan)} names")
     with Spin("mining urlscan.io for hostnames + raw origin IPs"):
@@ -1664,7 +1854,7 @@ def CollectPassive(Root):
         Info(f"urlscan candidate IP {Paint(I, Pal.Cyan)} (a scan resolved here - will validate)")
     if len(Show) > 12:
         Sub(f"... {len(Show) - 12} more candidate IP(s) queued", 1)
-    with Spin("scraping robots/sitemap/security.txt for hostnames"):
+    with Spin("scraping Robots/Sitemap/Security.txt for hostnames"):
         Scraped = ParsePassivePaths("https", Root, Root)
     if Scraped:
         Info(f"page assets referenced {Paint(str(len(Scraped)), Pal.Cyan)} hostnames")
@@ -1783,7 +1973,7 @@ def RunRecon(RawTarget, Mode, Words, OutPath=None, DoBrute=True, Neighbors=False
             Sub(f"dns zone apex: {Apex} (delegated subzone; scope stays at {Root})", 1)
 
     def PhaseWaf():
-        Hdr("WAF / EDGE DETECTION")
+        Hdr("WAF/EDGE DETECTION")
         Front = State["Front"] or ResolveHost(Host)
         Ip = next((I for I in Front if CdnOwner(I)), Front[0] if Front else None)
         if not Ip:
@@ -1795,7 +1985,7 @@ def RunRecon(RawTarget, Mode, Words, OutPath=None, DoBrute=True, Neighbors=False
             R = RawFetch(Ip, Host, not UseTls, "/", Tgt.get("Port"))
         Passive = DetectEdge(R["Headers"], R["Body"], R["Cookies"], R["Status"], R["Title"]) if R["Ok"] else None
         if DoWafProbe:
-            Sub("active differential probing (benign attack-shaped requests)", 1)
+            Sub("active differential probing (benign attack-shaped requests) - authorized targets only", 1)
             Res = WafProbe(Ip, Host, Tgt["Scheme"], Tgt.get("Port"))
         else:
             Res = {"Present": bool(Passive and (Passive["Generic"] or Passive["Confidence"] >= 60)),
@@ -1909,7 +2099,7 @@ def RunRecon(RawTarget, Mode, Words, OutPath=None, DoBrute=True, Neighbors=False
                 Warn(f"{len(Kids)} distinct direct children under {Root} - this may be a registry suffix, not one org; verify or set --root")
 
     def PhaseBaseline():
-        with Spin("fingerprinting baseline (title/favicon/assets/cert)"):
+        with Spin("fingerprinting baseline (Title/Favi/Assets/Cert)"):
             State["Base"] = BuildBaseline(Tgt)
         Base = State["Base"]
         FavTxt = f"mmh3={Base['Favicon']['Mmh3']}" if Base["Favicon"] else "none"
@@ -2624,6 +2814,7 @@ def BuildParser():
                "  origenie www.example.com --host-only\n"
                "  origenie example.com --no-subs\n"
                "  origenie example.com --no-waf-probe\n"
+               "  origenie example.com --install-deps\n"
                "  origenie example.co.xyz --root example.co.xyz\n"
                "  origenie example.com --psl /path/public_suffix_list.dat\n"
                "  origenie --wizard\n")
@@ -2643,6 +2834,8 @@ def BuildParser():
     Parser.add_argument("--no-brute", action="store_true", help="skip subdomain brute force")
     Parser.add_argument("--no-subs", action="store_true", help="skip subdomain enumeration entirely")
     Parser.add_argument("--no-waf-probe", action="store_true", help="passive WAF/edge detection only (no attack-shaped probes)")
+    Parser.add_argument("--install-deps", action="store_true", help="auto-install missing optional deps without prompting")
+    Parser.add_argument("--no-install-deps", action="store_true", help="never prompt to install optional deps")
     Parser.add_argument("--host-only", action="store_true", help="recon only the exact host entered, not its parent domain")
     Parser.add_argument("--root", help="force the scope root domain (overrides auto-detection)")
     Parser.add_argument("--psl", help="load a local public_suffix_list.dat instead of fetching")
@@ -2663,6 +2856,8 @@ def Main():
     Cfg.Verbose = 0 if Args.quiet else Args.verbose
     ShowBanner()
     try:
+        if not Args.no_install_deps:
+            OfferDeps(Auto=Args.install_deps)
         with Spin("loading cdn/waf ip intelligence"):
             LoadCdnRanges()
         with Spin("loading public suffix list (scope guard)"):
@@ -2677,6 +2872,8 @@ def Main():
             Sub("dns backend: dig", 2)
         else:
             Warn("no dnspython or dig found - DNS features limited to A/AAAA via socket")
+        if not HaveSsl:
+            Sub("openssl absent - certificate SAN/CN parsing disabled", 2)
         if Args.wizard:
             if not sys.stdin.isatty():
                 Fail("wizard needs an interactive terminal")

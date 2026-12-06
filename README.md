@@ -221,11 +221,6 @@ Deep probe on hits: PTR, ASN (Team Cymru, IPv4+IPv6), 13 common ports, security-
 | Weird glyphs or boxes | `--ascii` (auto-enabled on dumb terminals) |
 | Anything else | `origenie --doctor --fix` |
 
-## Responsible use
-
-Only scan assets you own or are explicitly authorized to test.
-The `/24` neighbour sweep and active WAF probes can touch third-party infrastructure. Keep them opt-in and in-scope.
-
 > Do not be stupid.
 
 ---

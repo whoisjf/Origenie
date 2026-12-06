@@ -112,5 +112,5 @@ plus a `_summary.json`, and prints an aggregate table at the end:
 
 ## Notes
 ```
-- Don't be stupid.
+Don't be stupid.
 ```

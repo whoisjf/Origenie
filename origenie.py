@@ -1652,7 +1652,7 @@ def CollectPassive(Root):
     with Spin("querying CT logs"):
         Crt = GetCrtSh(Root) | GetCertSpotter(Root)
     Info(f"certificate transparency returned {Paint(str(len(Crt)), Pal.Cyan)} names")
-    with Spin("pulling passive DNS (wayback / otx / hackertarget / rapiddns)"):
+    with Spin("pulling passive DNS (wayback/otx/hackertarget/rapiddns)"):
         Passive = GetWayback(Root) | GetOtx(Root) | GetHackerTarget(Root) | GetRapidDns(Root)
     Info(f"passive DNS returned {Paint(str(len(Passive)), Pal.Cyan)} names")
     with Spin("mining urlscan.io for hostnames + raw origin IPs"):
@@ -1664,7 +1664,7 @@ def CollectPassive(Root):
         Info(f"urlscan candidate IP {Paint(I, Pal.Cyan)} (a scan resolved here - will validate)")
     if len(Show) > 12:
         Sub(f"... {len(Show) - 12} more candidate IP(s) queued", 1)
-    with Spin("scraping robots / sitemap / security.txt for hostnames"):
+    with Spin("scraping robots/sitemap/security.txt for hostnames"):
         Scraped = ParsePassivePaths("https", Root, Root)
     if Scraped:
         Info(f"page assets referenced {Paint(str(len(Scraped)), Pal.Cyan)} hostnames")
@@ -1795,7 +1795,7 @@ def RunRecon(RawTarget, Mode, Words, OutPath=None, DoBrute=True, Neighbors=False
             R = RawFetch(Ip, Host, not UseTls, "/", Tgt.get("Port"))
         Passive = DetectEdge(R["Headers"], R["Body"], R["Cookies"], R["Status"], R["Title"]) if R["Ok"] else None
         if DoWafProbe:
-            Sub("active differential probing (benign attack-shaped requests) - authorized targets only", 1)
+            Sub("active differential probing (benign attack-shaped requests)", 1)
             Res = WafProbe(Ip, Host, Tgt["Scheme"], Tgt.get("Port"))
         else:
             Res = {"Present": bool(Passive and (Passive["Generic"] or Passive["Confidence"] >= 60)),
@@ -1909,7 +1909,7 @@ def RunRecon(RawTarget, Mode, Words, OutPath=None, DoBrute=True, Neighbors=False
                 Warn(f"{len(Kids)} distinct direct children under {Root} - this may be a registry suffix, not one org; verify or set --root")
 
     def PhaseBaseline():
-        with Spin("fingerprinting baseline (title / favicon / assets / cert)"):
+        with Spin("fingerprinting baseline (title/favicon/assets/cert)"):
             State["Base"] = BuildBaseline(Tgt)
         Base = State["Base"]
         FavTxt = f"mmh3={Base['Favicon']['Mmh3']}" if Base["Favicon"] else "none"
@@ -2068,7 +2068,7 @@ def ReconIp(Tgt, Report, OutPath):
             Info(f"asn   AS{Asn['Asn']} {Paint(Asn['Org'], Pal.Cyan)} [{Asn['Cc']}] {Asn['Prefix']}")
         if Cdn:
             Warn(f"this IP belongs to {Cdn} - it is CDN/edge space, not an origin")
-        Hdr("TLS / VHOST LEAK")
+        Hdr("TLS/VHOST LEAK")
         R = RawFetch(Ip, Ip, True, Port=Tgt.get("Port"))
         Holder["R"] = R
         if R["Ok"] and R["Cert"]:
@@ -2459,7 +2459,7 @@ def Launcher():
     Hdr("HOW DO YOU WANT TO RUN")
     print(f"   {Paint('1', Pal.Cyan)}  {Paint('Scan', Pal.White)}   {Paint('- type a target (or a file) and go', Pal.Grey)}")
     print(f"   {Paint('2', Pal.Cyan)}  {Paint('Wizard', Pal.White)}       {Paint('- guided, every option step by step', Pal.Grey)}")
-    print(f"   {Paint('3', Pal.Cyan)}  {Paint('Parameters', Pal.White)}   {Paint('- show CLI flags / usage for scripting', Pal.Grey)}")
+    print(f"   {Paint('3', Pal.Cyan)}  {Paint('Parameters', Pal.White)}   {Paint('- show CLI flags/usage for scripting', Pal.Grey)}")
     print(f"   {Paint('4', Pal.Cyan)}  {Paint('Quit', Pal.White)}")
     print()
     Choice = Prompt("choose", Default="1", Choices=["1", "2", "3", "4"])

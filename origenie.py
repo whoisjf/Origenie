@@ -200,7 +200,7 @@ class Spin:
                 sys.stdout.flush()
 
 
-# ---------------------------------------------------------------- interrupt
+# Interrupt
 class Ctl:
     Stop = threading.Event()
 
@@ -274,7 +274,7 @@ def RunPool(Fn, Items, Workers, OnResult=None):
     return Out
 
 
-# ---------------------------------------------------------------- hashing
+# Hashing
 def Murmur3(Data, Seed=0):
     C1 = 0xcc9e2d51
     C2 = 0x1b873593
@@ -318,7 +318,7 @@ def FaviconHash(Raw):
     return Murmur3(base64.encodebytes(Raw))
 
 
-# ---------------------------------------------------------------- cdn ranges
+# CDN ranges
 CdnRanges = {
     "Cloudflare": [],
     "Akamai": ["23.32.0.0/11", "23.192.0.0/11", "104.64.0.0/10", "184.24.0.0/13", "2.16.0.0/13"],
@@ -389,7 +389,7 @@ def HttpSimple(Url, Timeout=None, HostHeader=None):
         return Resp.read()
 
 
-# ---------------------------------------------------------------- dns backend
+# DNS backend
 HaveDns = False
 try:
     import dns.resolver
@@ -491,7 +491,7 @@ def AsnLookup(Ip):
     return {"Asn": Asn, "Prefix": Parts[1], "Cc": Parts[2], "Org": Name}
 
 
-# ---------------------------------------------------------------- scope guard
+# Scope guard
 PslUrl = "https://publicsuffix.org/list/public_suffix_list.dat"
 PslMirror = "https://raw.githubusercontent.com/publicsuffix/list/master/public_suffix_list.dat"
 PslMaxAge = 7 * 86400
@@ -753,7 +753,7 @@ def ParseTarget(Raw):
     return Tgt, None
 
 
-# ---------------------------------------------------------------- http / certs
+# HTTP/Certs
 def ExtractTitle(Body):
     if not Body:
         return ""
@@ -913,7 +913,7 @@ def ParseCert(Der):
     return Info
 
 
-# ---------------------------------------------------------------- passive sources
+# Passive sources
 def GetCrtSh(Root):
     Subs = set()
     try:
@@ -1250,7 +1250,7 @@ def BuildBaseline(Tgt):
     return Base
 
 
-# ---------------------------------------------------------------- waf/edge engine
+# WAF/Edge engine
 WafSigs = [
  ("Cloudflare","waf/cdn",[("cf-ray",None),("cf-cache-status",None),("cf-mitigated",None)],["__cf_bm","cf_clearance","__cfduid"],["cloudflare"],["cloudflare","attention required","ray id","error 1020"],95),
  ("AWS CloudFront","cdn",[("x-amz-cf-id",None),("x-amz-cf-pop",None)],[],["cloudfront"],["cloudfront"],90),
@@ -2278,7 +2278,7 @@ def SaveReport(Report, Path):
         Fail(f"could not write report: {E}")
 
 
-# ---------------------------------------------------------------- interactive
+# Interactive
 def Prompt(Question, Default=None, Choices=None):
     Suffix = ""
     if Choices:

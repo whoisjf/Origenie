@@ -3,6 +3,7 @@
 import argparse
 import base64
 import concurrent.futures as Futures
+import gzip
 import hashlib
 import importlib
 import ipaddress
@@ -21,6 +22,7 @@ import time
 import urllib.request
 import urllib.error
 import urllib.parse
+import zlib
 from datetime import datetime
 
 Version = "1.0.0"
@@ -68,6 +70,20 @@ class Pal:
 
 
 IoLock = threading.Lock()
+
+
+def EnableAnsi():
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        K = ctypes.windll.kernel32
+        H = K.GetStdHandle(-11)
+        Mode = ctypes.c_uint32()
+        if K.GetConsoleMode(H, ctypes.byref(Mode)):
+            K.SetConsoleMode(H, Mode.value | 0x0004)
+    except Exception:
+        pass
 
 
 def Paint(Text, Code):
@@ -342,7 +358,7 @@ def LoadCdnRanges():
     Live = []
     for Url in ("https://www.cloudflare.com/ips-v4", "https://www.cloudflare.com/ips-v6"):
         try:
-            Body = HttpSimple(Url, Timeout=6)
+            Body = HttpGet(Url, Timeout=8, Retries=2)
             if Body:
                 Live += [L.strip() for L in Body.decode("utf-8", "ignore").splitlines() if L.strip()]
         except Exception:
@@ -391,6 +407,46 @@ def HttpSimple(Url, Timeout=None, HostHeader=None):
     Ctx.verify_mode = ssl.CERT_NONE
     with urllib.request.urlopen(Req, timeout=Timeout, context=Ctx) as Resp:
         return Resp.read()
+
+
+def HttpGet(Url, Timeout=15, Retries=2, Verify=True):
+    # trusted-data downloader: verified TLS, gzip/deflate, retries, curl/wget fallback
+    Last = None
+    for Attempt in range(max(1, Retries)):
+        try:
+            Req = urllib.request.Request(Url, headers={"User-Agent": Cfg.Agent, "Accept": "*/*",
+                                                       "Accept-Encoding": "gzip, deflate, identity"})
+            Ctx = ssl.create_default_context()
+            if not Verify:
+                Ctx.check_hostname = False
+                Ctx.verify_mode = ssl.CERT_NONE
+            with urllib.request.urlopen(Req, timeout=Timeout, context=Ctx) as Resp:
+                Data = Resp.read()
+                Enc = (Resp.headers.get("Content-Encoding") or "").lower()
+                if "gzip" in Enc:
+                    Data = gzip.decompress(Data)
+                elif "deflate" in Enc:
+                    try:
+                        Data = zlib.decompress(Data)
+                    except Exception:
+                        Data = zlib.decompress(Data, -zlib.MAX_WBITS)
+                return Data
+        except Exception as E:
+            Last = E
+            time.sleep(0.5 * (Attempt + 1))
+    for Cmd in (["curl", "-fsSL", "--max-time", str(Timeout), "--retry", "1", "-A", Cfg.Agent, Url],
+                ["wget", "-qO-", "--timeout", str(Timeout), "--tries", "1", "-U", Cfg.Agent, Url]):
+        if not shutil.which(Cmd[0]):
+            continue
+        try:
+            R = subprocess.run(Cmd, capture_output=True, timeout=Timeout + 10)
+            if R.returncode == 0 and R.stdout:
+                return R.stdout
+        except Exception as E:
+            Last = E
+    if Last:
+        raise Last
+    return None
 
 
 # DNS Backend
@@ -605,14 +661,18 @@ def PipInstallDnspython():
             subprocess.run([sys.executable, "-m", "ensurepip", "--upgrade"], capture_output=True, timeout=90)
         except Exception:
             return False
-    Cmd = [sys.executable, "-m", "pip", "install", "--user", "dnspython"]
-    try:
-        R = subprocess.run(Cmd, capture_output=True, text=True, timeout=240)
-        if R.returncode != 0 and "externally-managed" in (R.stdout + R.stderr).lower():
-            R = subprocess.run(Cmd + ["--break-system-packages"], capture_output=True, text=True, timeout=240)
-        return R.returncode == 0
-    except Exception:
-        return False
+    Base = [sys.executable, "-m", "pip", "install"]
+    Attempts = [Base + ["--user", "dnspython"],
+                Base + ["--user", "--break-system-packages", "dnspython"],
+                Base + ["dnspython"]]
+    for Cmd in Attempts:
+        try:
+            R = subprocess.run(Cmd, capture_output=True, text=True, timeout=240)
+            if R.returncode == 0:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def RunSysInstall(Pkgs):
@@ -680,17 +740,40 @@ def OfferDeps(Auto=False):
 
 
 # Scope guard
-PslUrl = "https://publicsuffix.org/list/public_suffix_list.dat"
-PslMirror = "https://raw.githubusercontent.com/publicsuffix/list/master/public_suffix_list.dat"
+PslMirrors = [
+    "https://cdn.jsdelivr.net/gh/publicsuffix/list@master/public_suffix_list.dat",
+    "https://raw.githubusercontent.com/publicsuffix/list/master/public_suffix_list.dat",
+    "https://publicsuffix.org/list/public_suffix_list.dat",
+    "https://raw.githack.com/publicsuffix/list/master/public_suffix_list.dat",
+]
 PslMaxAge = 7 * 86400
 PslNormal = set()
 PslException = set()
 PslSource = "none"
+PslError = ""
+PslAllowFetch = True
+PslUpgraded = False
+
+
+def CacheDir():
+    Sys = platform.system()
+    if Sys == "Windows":
+        Base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        return os.path.join(Base, "origenie", "Cache")
+    if Sys == "Darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Caches", "origenie")
+    Base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(Base, "origenie")
 
 
 def PslCachePath():
-    Base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
-    return os.path.join(Base, "origenie", "public_suffix_list.dat")
+    return os.path.join(CacheDir(), "public_suffix_list.dat")
+
+
+def LocalPslCandidates():
+    Here = os.path.dirname(os.path.abspath(__file__))
+    return [os.path.join(Here, "public_suffix_list.dat"),
+            os.path.join(os.getcwd(), "public_suffix_list.dat")]
 
 
 def ParsePsl(Text):
@@ -713,49 +796,89 @@ def ParsePsl(Text):
     return Normal, Exc
 
 
-def LoadPsl(AllowFetch=True, LocalPath=None, Refresh=False):
-    global PslNormal, PslException, PslSource
-    if LocalPath and os.path.isfile(LocalPath):
-        try:
-            PslNormal, PslException = ParsePsl(open(LocalPath, encoding="utf-8", errors="ignore").read())
-            PslSource = "local"
-            return True
-        except Exception:
-            pass
-    Cache = PslCachePath()
-    if os.path.isfile(Cache) and not Refresh and (time.time() - os.path.getmtime(Cache) < PslMaxAge):
-        try:
-            PslNormal, PslException = ParsePsl(open(Cache, encoding="utf-8", errors="ignore").read())
-            PslSource = "cache"
-            return True
-        except Exception:
-            pass
-    if AllowFetch:
-        for Url in (PslUrl, PslMirror):
+def LooksLikePsl(Text):
+    if not Text or len(Text) < 5000:
+        return False
+    Low = Text.lower()
+    return "\ncom\n" in Low and "co.uk" in Low and ("begin icann domains" in Low or "publicsuffix" in Low)
+
+
+def WriteCache(Text):
+    try:
+        Path = PslCachePath()
+        os.makedirs(os.path.dirname(Path), exist_ok=True)
+        Tmp = Path + ".tmp"
+        with open(Tmp, "w", encoding="utf-8") as F:
+            F.write(Text)
+        os.replace(Tmp, Path)
+    except Exception:
+        pass
+
+
+def LoadPsl(AllowFetch=True, LocalPath=None, Refresh=False, Budget=45):
+    global PslNormal, PslException, PslSource, PslError
+    PslError = ""
+    Paths = ([LocalPath] if LocalPath else []) + LocalPslCandidates()
+    for P in Paths:
+        if P and os.path.isfile(P):
             try:
-                Text = HttpSimple(Url, Timeout=12).decode("utf-8", "ignore")
+                Text = open(P, encoding="utf-8", errors="ignore").read()
                 N, E = ParsePsl(Text)
                 if len(N) > 1000:
                     PslNormal, PslException = N, E
-                    PslSource = "live"
-                    try:
-                        os.makedirs(os.path.dirname(Cache), exist_ok=True)
-                        with open(Cache, "w", encoding="utf-8") as F:
-                            F.write(Text)
-                    except Exception:
-                        pass
+                    PslSource = "local"
                     return True
-            except Exception:
+            except Exception as Ex:
+                PslError = f"local {P}: {Ex}"
+    Cache = PslCachePath()
+    if os.path.isfile(Cache) and not Refresh and (time.time() - os.path.getmtime(Cache) < PslMaxAge):
+        try:
+            Text = open(Cache, encoding="utf-8", errors="ignore").read()
+            N, E = ParsePsl(Text)
+            if len(N) > 1000:
+                PslNormal, PslException = N, E
+                PslSource = "cache"
+                return True
+        except Exception as Ex:
+            PslError = f"cache: {Ex}"
+    if AllowFetch:
+        Start = time.time()
+        for Url in PslMirrors:
+            if time.time() - Start > Budget:
+                PslError = "fetch budget exhausted"
+                break
+            try:
+                Text = HttpGet(Url, Timeout=15, Retries=2).decode("utf-8", "ignore")
+                N, E = ParsePsl(Text)
+                if len(N) > 1000 and LooksLikePsl(Text):
+                    PslNormal, PslException = N, E
+                    PslSource = "live"
+                    WriteCache(Text)
+                    return True
+                PslError = f"{Url}: not a valid PSL (captive portal / block page?)"
+            except Exception as Ex:
+                PslError = f"{Url}: {Ex}"
                 continue
     if os.path.isfile(Cache):
         try:
-            PslNormal, PslException = ParsePsl(open(Cache, encoding="utf-8", errors="ignore").read())
-            PslSource = "cache(stale)"
-            return True
-        except Exception:
-            pass
+            Text = open(Cache, encoding="utf-8", errors="ignore").read()
+            N, E = ParsePsl(Text)
+            if len(N) > 1000:
+                PslNormal, PslException = N, E
+                PslSource = "cache(stale)"
+                return True
+        except Exception as Ex:
+            PslError = f"stale cache: {Ex}"
     PslSource = "builtin"
     return False
+
+
+def TryUpgradePsl():
+    global PslUpgraded
+    if PslUpgraded or PslSource not in ("none", "builtin") or not PslAllowFetch:
+        return
+    PslUpgraded = True
+    LoadPsl(AllowFetch=True, Budget=15)
 
 
 def PslSuffixLen(Host):
@@ -1005,7 +1128,13 @@ def RawFetch(Ip, HostHeader, UseTls, Path="/", Port=None, Timeout=None, Method="
                 Ctx.set_alpn_protocols(["http/1.1"])
             except Exception:
                 pass
-            Sock = Ctx.wrap_socket(Sock, server_hostname=HostHeader)
+            Sni = HostHeader
+            try:
+                ipaddress.ip_address(HostHeader)
+                Sni = None
+            except Exception:
+                pass
+            Sock = Ctx.wrap_socket(Sock, server_hostname=Sni)
             try:
                 Der = Sock.getpeercert(binary_form=True)
                 if Der:
@@ -1073,32 +1202,119 @@ def RawFetch(Ip, HostHeader, UseTls, Path="/", Port=None, Timeout=None, Method="
     return Result
 
 
+def DerTLV(Data, Pos):
+    Tag = Data[Pos]; Pos += 1
+    L = Data[Pos]; Pos += 1
+    if L & 0x80:
+        N = L & 0x7F
+        L = int.from_bytes(Data[Pos:Pos + N], "big"); Pos += N
+    return Tag, Pos, Data[Pos:Pos + L], Pos + L
+
+
+def DerKids(Blob):
+    Out = []; Pos = 0
+    while Pos < len(Blob):
+        Tag, Start, Val, Pos = DerTLV(Blob, Pos)
+        Out.append((Tag, Val))
+    return Out
+
+
+def FmtAsn1Time(Raw):
+    try:
+        S = Raw.decode("ascii")
+        if S.endswith("Z"):
+            S = S[:-1]
+        if len(S) == 12:
+            YY = int(S[0:2]); YY += 2000 if YY < 50 else 1900
+            Rest = S[2:]
+        elif len(S) == 14:
+            YY = int(S[0:4]); Rest = S[4:]
+        else:
+            return Raw.decode("ascii", "ignore")
+        Mo, Dy, Hh, Mm, Ss = Rest[0:2], Rest[2:4], Rest[4:6], Rest[6:8], Rest[8:10]
+        Mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][int(Mo) - 1]
+        return f"{Mon} {int(Dy)} {Hh}:{Mm}:{Ss} {YY} GMT"
+    except Exception:
+        return Raw.decode("ascii", "ignore")
+
+
+def ParseCertDer(Der):
+    Out = {"Sans": [], "Cn": "", "Issuer": "", "NotAfter": ""}
+    try:
+        _, _, Cert, _ = DerTLV(Der, 0)
+        Kids = DerKids(Cert)
+        Tbs = Kids[0][1]
+        Fields = DerKids(Tbs)
+        I = 1 if Fields and Fields[0][0] == 0xA0 else 0
+        Issuer = Fields[I + 2][1]; Validity = Fields[I + 3][1]; Subject = Fields[I + 4][1]
+
+        def NameCnO(Name):
+            Cn = ""; O = ""
+            for _, Rdn in DerKids(Name):
+                for _, Atv in DerKids(Rdn):
+                    Kv = DerKids(Atv)
+                    if len(Kv) >= 2:
+                        Raw = Kv[0][1]
+                        Val = Kv[1][1].decode("utf-8", "ignore")
+                        if Raw == b"\x55\x04\x03":
+                            Cn = Val
+                        elif Raw == b"\x55\x04\x0a":
+                            O = Val
+            return Cn, O
+
+        Out["Cn"] = NameCnO(Subject)[0]
+        ICn, IO = NameCnO(Issuer)
+        Out["Issuer"] = IO or ICn
+        Vk = DerKids(Validity)
+        if len(Vk) >= 2:
+            Out["NotAfter"] = FmtAsn1Time(Vk[1][1])
+        for Tag, Val in Fields:
+            if Tag == 0xA3:
+                ExtSeq = DerKids(Val)[0][1]
+                for _, Ext in DerKids(ExtSeq):
+                    Ek = DerKids(Ext)
+                    if Ek and Ek[0][1] == b"\x55\x1d\x11":
+                        Octet = Ek[-1][1]
+                        _, _, Gn, _ = DerTLV(Octet, 0)
+                        for GTag, GVal in DerKids(Gn):
+                            if GTag == 0x82:
+                                Out["Sans"].append(GVal.decode("ascii", "ignore"))
+    except Exception:
+        pass
+    Out["Sans"] = sorted(set(Out["Sans"]))
+    return Out
+
+
 def ParseCert(Der):
     Info = {"Sans": [], "Cn": "", "Issuer": "", "NotAfter": "",
             "Sha256": hashlib.sha256(Der).hexdigest()}
-    if not HaveSsl:
-        return Info
-    try:
-        Out = subprocess.run(["openssl", "x509", "-inform", "DER", "-noout",
-                              "-subject", "-issuer", "-enddate", "-ext", "subjectAltName"],
-                             input=Der, capture_output=True, timeout=6)
-        Text = Out.stdout.decode("utf-8", "ignore")
-        for Ln in Text.splitlines():
-            Ln = Ln.strip()
-            if Ln.startswith("subject="):
-                Cn = re.search(r"CN\s*=\s*([^,/\n]+)", Ln)
-                if Cn:
-                    Info["Cn"] = Cn.group(1).strip()
-            elif Ln.startswith("issuer="):
-                Iss = re.search(r"(?:O|CN)\s*=\s*([^,/\n]+)", Ln)
-                if Iss:
-                    Info["Issuer"] = Iss.group(1).strip()
-            elif Ln.startswith("notAfter="):
-                Info["NotAfter"] = Ln.split("=", 1)[1].strip()
-            elif "DNS:" in Ln:
-                Info["Sans"] += re.findall(r"DNS:([^,\s]+)", Ln)
-    except Exception:
-        pass
+    if HaveSsl:
+        try:
+            Out = subprocess.run(["openssl", "x509", "-inform", "DER", "-noout",
+                                  "-subject", "-issuer", "-enddate", "-ext", "subjectAltName"],
+                                 input=Der, capture_output=True, timeout=6)
+            Text = Out.stdout.decode("utf-8", "ignore")
+            for Ln in Text.splitlines():
+                Ln = Ln.strip()
+                if Ln.startswith("subject="):
+                    Cn = re.search(r"CN\s*=\s*([^,/\n]+)", Ln)
+                    if Cn:
+                        Info["Cn"] = Cn.group(1).strip()
+                elif Ln.startswith("issuer="):
+                    Iss = re.search(r"(?:O|CN)\s*=\s*([^,/\n]+)", Ln)
+                    if Iss:
+                        Info["Issuer"] = Iss.group(1).strip()
+                elif Ln.startswith("notAfter="):
+                    Info["NotAfter"] = Ln.split("=", 1)[1].strip()
+                elif "DNS:" in Ln:
+                    Info["Sans"] += re.findall(r"DNS:([^,\s]+)", Ln)
+        except Exception:
+            pass
+    if not Info["Sans"] and not Info["Cn"]:
+        Py = ParseCertDer(Der)
+        for K in ("Sans", "Cn", "Issuer", "NotAfter"):
+            if Py.get(K):
+                Info[K] = Py[K]
     Info["Sans"] = sorted(set(Info["Sans"]))
     return Info
 
@@ -1903,6 +2119,7 @@ def NeighborScan(Ip, Host, Scheme, Base, Skip, Root):
 
 def RunRecon(RawTarget, Mode, Words, OutPath=None, DoBrute=True, Neighbors=False, Root=None, Scope="domain", DoSubs=True, DoWafProbe=True):
     Ctl.Stop.clear()
+    TryUpgradePsl()
     Tgt = NormalizeTarget(RawTarget)
     Host = Tgt["Host"]
     Hdr("TARGET")
@@ -2850,6 +3067,7 @@ def BuildParser():
 def Main():
     Parser = BuildParser()
     Args = Parser.parse_args()
+    EnableAnsi()
     Cfg.Color = not Args.no_color and (sys.stdout.isatty() or os.environ.get("FORCE_COLOR"))
     Cfg.Threads = max(1, min(200, Args.threads))
     Cfg.Timeout = max(1, min(60, Args.timeout))
@@ -2860,10 +3078,19 @@ def Main():
             OfferDeps(Auto=Args.install_deps)
         with Spin("loading cdn/waf ip intelligence"):
             LoadCdnRanges()
+        global PslAllowFetch
+        PslAllowFetch = not Args.no_psl_fetch
         with Spin("loading public suffix list (scope guard)"):
-            LoadPsl(AllowFetch=not Args.no_psl_fetch, LocalPath=Args.psl, Refresh=Args.refresh_psl)
+            LoadPsl(AllowFetch=PslAllowFetch, LocalPath=Args.psl, Refresh=Args.refresh_psl)
         if PslSource in ("none", "builtin"):
-            Warn(f"public suffix list: {PslSource} - offline fallback (compact list + heuristic)")
+            Msg = f"public suffix list: {PslSource} - offline fallback (compact list + heuristic)"
+            if PslError:
+                Msg += f"  [{PslError}]"
+            if PslAllowFetch:
+                Warn(Msg)
+                Sub("fix: run once online to cache it, drop public_suffix_list.dat beside the script, or use --psl PATH", 1)
+            else:
+                Info(Msg + " (fetch disabled)")
         else:
             Info(f"public suffix list: {Paint(PslSource, Pal.Cyan)} ({len(PslNormal)} rules, {len(PslException)} exceptions)")
         if HaveDns:
@@ -2873,7 +3100,7 @@ def Main():
         else:
             Warn("no dnspython or dig found - DNS features limited to A/AAAA via socket")
         if not HaveSsl:
-            Sub("openssl absent - certificate SAN/CN parsing disabled", 2)
+            Sub("openssl absent - using built-in DER cert parser", 2)
         if Args.wizard:
             if not sys.stdin.isatty():
                 Fail("wizard needs an interactive terminal")

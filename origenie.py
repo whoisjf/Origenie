@@ -806,6 +806,87 @@ def ReverseDns(Ip):
     except Exception:
         return None
 
+def ReverseIpLookup(Ip):
+    Domains = set()
+    try:
+        Ver = ipaddress.ip_address(Ip).version
+    except Exception:
+        Ver = 4
+    try:
+        Text = HttpSimple(f"https://api.hackertarget.com/reverseiplookup/?q={Ip}", Timeout=12).decode("utf-8", "ignore")
+        Low = Text.lower()
+        if "error" not in Low and "api count exceeded" not in Low and "no records" not in Low and "invalid" not in Low:
+            for Ln in Text.splitlines():
+                H = CleanName(Ln.strip())
+                if H and ValidHost(H):
+                    Domains.add(H)
+    except Exception:
+        pass
+    try:
+        Kind = "IPv4" if Ver == 4 else "IPv6"
+        Data = json.loads(HttpSimple(f"https://otx.alienvault.com/api/v1/indicators/{Kind}/{Ip}/passive_dns", Timeout=15).decode("utf-8", "ignore"))
+        for Row in Data.get("passive_dns", []):
+            H = CleanName(Row.get("hostname", ""))
+            if H and ValidHost(H):
+                Domains.add(H)
+    except Exception:
+        pass
+    try:
+        Html = HttpSimple(f"https://rapiddns.io/sameip/{Ip}?full=1", Timeout=15).decode("utf-8", "ignore")
+        for M in re.findall(r"<td>\s*([a-z0-9_.\-]+\.[a-z]{2,})\s*</td>", Html, re.I):
+            H = CleanName(M)
+            if H and ValidHost(H):
+                Domains.add(H)
+    except Exception:
+        pass
+    try:
+        Data = json.loads(HttpSimple(f"https://urlscan.io/api/v1/search/?q=page.ip:{Ip}&size=50", Timeout=15).decode("utf-8", "ignore"))
+        for Row in Data.get("results", []):
+            H = CleanName(Row.get("page", {}).get("domain", ""))
+            if H and ValidHost(H):
+                Domains.add(H)
+    except Exception:
+        pass
+    return sorted(Domains)[:200]
+
+
+def ServiceLabel(Real=None, Rev="", AsnOrg=""):
+    Bits = []
+    H = (Real or {}).get("Headers", {}) or {}
+    Srv = (H.get("server") or "").strip()
+    Pow = (H.get("x-powered-by") or "").strip()
+    if Srv:
+        Bits.append(Srv)
+    if Pow and Pow.lower() not in Srv.lower():
+        Bits.append(Pow)
+    Hay = (Srv + " " + Pow + " " + ((Real or {}).get("Title") or "")).lower()
+    for Tok, Label in (("plesk", "Plesk"), ("cpanel", "cPanel"), ("whm", "WHM"), ("webmin", "Webmin"),
+                       ("directadmin", "DirectAdmin"), ("litespeed", "LiteSpeed"), ("openresty", "OpenResty"),
+                       ("gunicorn", "Gunicorn"), ("cloudflare", "Cloudflare"), ("amazons3", "S3"), ("awselb", "AWS ELB")):
+        if Tok in Hay and Label not in Bits:
+            Bits.append(Label)
+    R = (Rev or "").lower()
+    for Suff, Label in (("linodeusercontent.com", "Linode"), ("vultrusercontent.com", "Vultr"),
+                        ("compute.amazonaws.com", "AWS EC2"), ("cloudfront.net", "CloudFront"),
+                        ("1e100.net", "Google"), ("googleusercontent.com", "Google Cloud"),
+                        ("azurewebsites.net", "Azure"), ("cloudapp.azure.com", "Azure"),
+                        ("your-server.de", "Hetzner"), ("hetzner.de", "Hetzner"),
+                        ("ovh.net", "OVH"), ("contaboserver.net", "Contabo"), ("digitalocean.com", "DigitalOcean")):
+        if Suff in R and Label not in Bits:
+            Bits.append(Label)
+    return ", ".join(Bits[:4])
+
+
+def IpAssociations(Ip, Real=None, Rev="", AsnOrg=""):
+    Domains = set(ReverseIpLookup(Ip))
+    try:
+        for San in ((Real or {}).get("Cert") or {}).get("Sans", []):
+            H = CleanName(San)
+            if H and ValidHost(H):
+                Domains.add(H)
+    except Exception:
+        pass
+    return {"Domains": sorted(Domains)[:200], "Service": ServiceLabel(Real, Rev, AsnOrg), "Ptr": Rev}
 
 def AsnLookup(Ip):
     try:
@@ -2729,6 +2810,13 @@ def RunRecon(RawTarget, Mode, Words, OutPath=None, DoBrute=True, Neighbors=False
                 Sub(f"ptr   {Rev}", 1)
             if Asn:
                 Sub(f"asn   AS{Asn['Asn']} {Asn['Org']} [{Asn['Cc']}] {Asn['Prefix']}", 1)
+            Assoc = IpAssociations(Ip, S["Real"], Rev, (Asn or {}).get("Org", ""))
+            if Assoc["Service"]:
+                Sub(f"service  {Assoc['Service']}", 1)
+            if Assoc["Domains"]:
+                Sub(f"domains on IP ({len(Assoc['Domains'])}): {', '.join(Assoc['Domains'][:8])}", 1)
+                if len(Assoc["Domains"]) > 8:
+                    Sub(f"... +{len(Assoc['Domains']) - 8} more in report", 1)
             Ports = PortProbe(Ip)
             if Ports:
                 PortTxt = ", ".join(f"{P}" + (f"({B[:24]})" if B else "") for P, B in Ports)
@@ -2741,7 +2829,8 @@ def RunRecon(RawTarget, Mode, Words, OutPath=None, DoBrute=True, Neighbors=False
             State["DeepDone"].add(Ip)
             Report["Findings"].append({"Type": "origin", "Ip": Ip, "Verdict": S["Verdict"],
                                        "Score": S["Score"], "Ptr": Rev, "Asn": Asn,
-                                       "OpenPorts": [P for P, _ in Ports], "LeakyHeaders": Leaky})
+                                       "OpenPorts": [P for P, _ in Ports], "LeakyHeaders": Leaky,
+                                       "Service": Assoc["Service"], "AssociatedDomains": Assoc["Domains"]})
 
     def PhaseNeighbors():
         Winners = [S for S in State["Scored"] if S["Verdict"] in ("CONFIRMED", "LIKELY") and ":" not in S["Ip"]]
@@ -2995,6 +3084,13 @@ def WriteTextReport(Report, Path):
         for F in Finds:
             Kind = F.get("Type", "?")
             if Kind == "origin":
+                if F.get("Service"):
+                    L.append(f"     service : {F['Service']}")
+                if F.get("AssociatedDomains"):
+                    Doms = F["AssociatedDomains"]
+                    L.append(f"     domains on IP ({len(Doms)}): {', '.join(Doms[:20])}")
+                    if len(Doms) > 20:
+                        L.append(f"       ... +{len(Doms) - 20} more")
                 L.append(f"  origin {F.get('Ip')} [{F.get('Verdict')} {F.get('Score')}%]")
                 if F.get("Ptr"):
                     L.append(f"     ptr   : {F['Ptr']}")
